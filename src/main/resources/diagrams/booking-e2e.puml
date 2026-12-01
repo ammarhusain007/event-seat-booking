@@ -1,0 +1,105 @@
+@startuml
+title Event seat booking - end-to-end flow
+autonumber
+
+actor User
+participant "BookingController" as API
+participant "BookingService" as Service
+participant "Spring Data JPA / Hibernate" as JPA
+database "In-memory H2" as DB
+participant "Expiry scheduler" as Scheduler
+
+== Create anonymous user ==
+User -> API: POST /api/users
+API -> Service: createUser()
+Service -> JPA: persist BookingUser(id, version=0)
+JPA -> DB: INSERT booking_users
+DB --> JPA: generated row stored
+JPA --> Service: commit
+Service --> API: User_xxxxx
+API --> User: 200 / userId
+
+== Discover seats ==
+User -> API: GET /api/events
+API -> Service: events()
+Service -> JPA: load events and inventory counts
+JPA -> DB: SELECT events + count event_seats
+DB --> API: event IDs and details
+
+User -> API: GET /api/events/{eventId}/seats/available
+API -> Service: availableSeats(eventId)
+Service -> JPA: expire event holds past held_until
+JPA -> DB: UPDATE expired seat_holds to AVAILABLE
+Service -> JPA: query available event seats
+JPA -> DB: SELECT seats with AVAILABLE status
+DB --> API: available seat list
+API --> User: 200 / seats
+
+== Hold a seat ==
+User -> API: POST /api/events/{eventId}/seats/{seatId}/hold
+note right: X-User-Id contains the issued anonymous ID
+API -> Service: hold(eventId, seatId, userId)
+Service -> JPA: begin transaction; validate user and OPEN event
+Service -> JPA: expire event holds; load target seat hold
+JPA -> DB: SELECT user, event, target hold, prior user holds
+DB --> JPA: current persisted state
+alt target missing
+  Service --> API: 404 Not Found
+else target not AVAILABLE
+  Service --> API: 409 Conflict
+else user already has a confirmed seat
+  Service --> API: 409 Conflict
+else seat can be held
+  Service -> JPA: release user's previous HELD seat(s)
+  Service -> JPA: set target HELD, userId, heldUntil = now + 5 min
+  Service -> JPA: update versioned BookingUser row
+  JPA -> DB: UPDATE seat_holds and booking_users
+  alt optimistic version matches
+    DB --> JPA: commit
+    JPA --> Service: updated hold and new versions
+    Service --> API: 200 / HELD and heldUntil
+  else optimistic locking conflict
+    DB --> JPA: rollback transaction
+    Service -> Service: retry from fresh transaction (up to 4 attempts)
+    note right: Retry observes the winning hold or re-applies the user's latest selection.
+  end
+end
+
+== Confirm the held seat ==
+User -> API: POST /api/events/{eventId}/seats/{seatId}/confirm
+API -> Service: confirm(eventId, seatId, userId)
+Service -> JPA: begin transaction; validate user and OPEN event
+Service -> JPA: expire event holds; load target hold
+JPA -> DB: SELECT target hold and owner
+DB --> JPA: current status, userId, heldUntil, version
+alt target seat missing
+  Service --> API: 404 Not Found
+else not HELD by caller or deadline has passed
+  Service --> API: 409 Conflict
+else currently held by caller and before deadline
+  Service -> JPA: set status CONFIRMED; clear heldUntil
+  Service -> JPA: touch versioned user row
+  JPA -> DB: UPDATE seat_holds and booking_users
+  alt optimistic versions match
+    DB --> JPA: commit
+    Service --> API: 200 / CONFIRMED
+  else optimistic locking conflict
+    DB --> JPA: rollback
+    Service -> Service: retry from fresh transaction (up to 4 attempts)
+  end
+end
+
+== Background expiry ==
+loop every configured cleanup interval (10 seconds by default)
+  Scheduler -> Service: releaseExpiredHolds()
+  Service -> JPA: find HELD rows where heldUntil <= now
+  JPA -> DB: SELECT expired holds; UPDATE them to AVAILABLE
+  DB --> Scheduler: expired holds released
+end
+
+note over Service, DB
+Request-time expiry makes a timed-out seat claimable immediately and prevents late confirmation.
+The periodic cleanup reclaims expired rows even when no client requests arrive.
+When confirm rejects an expired hold, its transaction rolls back; the deadline check still rejects confirmation.
+end note
+@enduml

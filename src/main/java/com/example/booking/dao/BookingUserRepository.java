@@ -1,0 +1,8 @@
+package com.example.booking.dao;
+
+import com.example.booking.domain.*;
+
+import org.springframework.data.jpa.repository.JpaRepository;
+
+public interface BookingUserRepository extends JpaRepository<BookingUser, String> {
+}

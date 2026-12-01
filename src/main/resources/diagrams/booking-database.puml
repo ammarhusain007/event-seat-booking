@@ -1,0 +1,74 @@
+@startuml
+title Event seat booking - Hibernate / H2 schema
+hide methods
+hide stereotypes
+skinparam linetype ortho
+
+entity "events" as events {
+  * id : BIGINT <<PK>>
+  --
+  * name : VARCHAR(200)
+  * opens_at : TIMESTAMP WITH TIME ZONE
+  * status : VARCHAR(20)
+}
+
+entity "seat_master" as seats {
+  * id : BIGINT <<PK>>
+  --
+  * seat_number : VARCHAR(30) <<UQ>>
+  * section_name : VARCHAR(80)
+}
+
+entity "event_seats" as event_seats {
+  * event_id : BIGINT <<PK, FK>>
+  * seat_id : BIGINT <<PK, FK>>
+  --
+  price : DECIMAL(10,2)
+}
+
+entity "seat_holds" as seat_holds {
+  * event_id : BIGINT <<PK, FK>>
+  * seat_id : BIGINT <<PK, FK>>
+  --
+  * status : VARCHAR(20)
+  user_id : VARCHAR(10) <<FK, nullable>>
+  held_until : TIMESTAMP WITH TIME ZONE
+  * updated_at : TIMESTAMP WITH TIME ZONE
+  * version : BIGINT <<optimistic lock>>
+}
+
+entity "booking_users" as users {
+  * id : VARCHAR(10) <<PK>>
+  --
+  * version : BIGINT <<optimistic lock>>
+  * last_action_at : TIMESTAMP WITH TIME ZONE
+}
+
+events ||--o{ event_seats : event_id
+seats ||--o{ event_seats : seat_id
+event_seats ||--o| seat_holds : (event_id, seat_id)
+users ||--o{ seat_holds : user_id
+
+note right of event_seats
+Composite primary key: (event_id, seat_id)
+Represents seats assigned to a particular event.
+end note
+
+note right of seat_holds
+One current state row per event seat.
+status: AVAILABLE | HELD | CONFIRMED
+held_until is set only while HELD.
+The version column detects concurrent writes.
+end note
+
+note bottom of users
+IDs are generated as User_ followed by five digits.
+The versioned row coordinates concurrent selections
+by the same user across seats and events.
+end note
+
+note bottom
+H2 runs in memory; Hibernate creates and drops this schema with the application context.
+User seat limits (one active hold / one confirmed seat) are enforced by service transactions.
+end note
+@enduml
